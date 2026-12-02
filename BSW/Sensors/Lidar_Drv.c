@@ -23,7 +23,9 @@ static void lidar_uart_isr(const struct device *dev, void *user_data)
 {
     ARG_UNUSED(user_data);
 
-    while (uart_irq_update(dev) && uart_irq_rx_ready(dev)) {
+    uart_irq_update(dev);
+
+    while (uart_irq_rx_ready(dev)) {
         uint8_t byte;
         if (uart_fifo_read(dev, &byte, 1) != 1) {
             break;
