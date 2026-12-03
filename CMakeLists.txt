@@ -25,11 +25,13 @@ target_include_directories(app PRIVATE
 target_sources(app PRIVATE
     src/main.c
     ASW/controles.c
+    ASW/ASW_AccPid.c
     RTE/Rte_OS.c
     RTE/Acc_Signals.c
     BSW/Comm/Can_mis.c
     BSW/DCM/Dcm.c
     BSW/MCAL/gpio_mcal.c
+    BSW/IO/IoHwAb_Acc.c
     BSW/MOTOR/motor.c
     BSW/MCAL/pwm_mcal.c
     BSW/Direccion/Direccion.c

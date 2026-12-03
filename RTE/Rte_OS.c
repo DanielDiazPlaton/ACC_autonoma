@@ -9,6 +9,9 @@
 #include "Nvm_Manager.h"
 #include "controles.h"
 #include "Sensors_Mgr.h"
+#include "IoHwAb_Acc.h"
+#include "ASW_AccPid.h"
+#include "Ignition_Drv.h"
 
 /* Tamaños de stack (2048 bytes para hilos con ISO-TP/printk) */
 #define STACK_SIZE_diagnostic   1024
@@ -52,55 +55,91 @@ K_MSGQ_DEFINE(rte_acc_tx_msgq, sizeof(struct acc_tx_msg), 4, 4);
 /* Hilo 1: Diagnóstico UDS */
 void OsTask_diagnostic(void *p1, void *p2, void *p3)
 {
+    ARG_UNUSED(p1);
+    ARG_UNUSED(p2);
+    ARG_UNUSED(p3);
+
     while (1) {
         k_msleep(500);
     }
 }
 
-/* Hilo 2: Control ACC (50 ms) */
+/* Hilo 2: Control ACC con PID en ASW (50 ms) */
 void OsTask_control(void *p1, void *p2, void *p3)
 {
-    static uint8_t alive_cnt = 0;
-    uint8_t sim_speed = 60;
-    uint8_t sim_dist  = 45;
+    ARG_UNUSED(p1);
+    ARG_UNUSED(p2);
+    ARG_UNUSED(p3);
+
+    static uint8_t alive_cnt = 0U;
+    static uint8_t diag_div  = 0U;
 
     while (1) {
-        /* 1. Lectura de entradas físicas (Botón ACC PTD1 condicionado a Ignición) */
+        /* 1. Botón ACC (PTD1 condicionado a Ignición en PTB1) */
         Controles_ProcesarBotonAcc();
 
-        /* 2. Leer distancia fusionada real de sensores (TF-Luna + JSN-SR04T) */
+        /* 2. Entradas de hardware: potenciómetro y sensores fusionados */
+        uint16_t pot_raw = 0U;
+        uint8_t manual_speed_kmh = IoHwAb_ReadManualSpeedKmh(&pot_raw);
+
         bool real_target = false;
         uint16_t fused_cm = Sensors_GetFusedDistanceCm(&real_target);
-        uint8_t dist_m;
+        uint8_t dist_m = real_target ? (uint8_t)((fused_cm + 50U) / 100U) : 0U;
 
-        if (g_AccToClusterSignals.acc_state == ACC_STATE_ACTIVE) {
-            sim_speed = (sim_speed >= 115) ? 60 : (sim_speed + 1);
-            sim_dist  = (sim_dist <= 8) ? 45 : (sim_dist - 1);
+        /* 3. Paso del controlador PID en el ASW (condicionado a Ignición ON) */
+        bool ign_on = Ignition_IsOn();
+        Asw_AccInputs_t asw_in = {
+            .ignition_on       = ign_on,
+            .acc_active        = (g_AccToClusterSignals.acc_state == ACC_STATE_ACTIVE),
+            .manual_speed_kmh  = manual_speed_kmh,
+            .set_speed_req_kmh = g_ClusterToAccCommands.set_speed_req_kmh,
+            .gap_level_req     = g_ClusterToAccCommands.gap_level_req,
+            .target_detected   = real_target,
+            .fused_dist_cm     = fused_cm,
+        };
+        Asw_AccOutputs_t asw_out;
+        ASW_AccPid_Step(&asw_in, &asw_out);
 
-            /* Si los sensores físicos detectan objeto, usar distancia real; si no, simulación */
-            dist_m = real_target ? (uint8_t)((fused_cm + 50U) / 100U) : sim_dist;
+        /* 4. Actuación sobre hardware físico (bocina PTB3 y L298N IN1 en PTC1) */
+        IoHwAb_SetAlarmBuzzer(asw_out.buzzer_cmd);
+        IoHwAb_SetCruiseMotorEnable(asw_out.motor_in1_cmd);
 
-            g_AccToClusterSignals.motor_pwm_duty  = (dist_m < 15) ? 10 : 65;
-            g_AccSensorTelemetry.throttle_cmd_pct = g_AccToClusterSignals.motor_pwm_duty;
-            g_AccSensorTelemetry.brake_cmd_pct    = (dist_m < 12) ? 50 : 0;
-        } else {
-            dist_m = real_target ? (uint8_t)((fused_cm + 50U) / 100U) : sim_dist;
-            g_AccToClusterSignals.motor_pwm_duty  = 0;
-            g_AccSensorTelemetry.throttle_cmd_pct = 0;
-            g_AccSensorTelemetry.brake_cmd_pct    = 0;
+        /* 5. Empaquetado de señales CAN 0x180 y telemetría 0x181 */
+        uint8_t flags = real_target ? ACC_FLAG_TARGET_DETECTED : 0U;
+        if (asw_out.collision_alarm) {
+            flags |= ACC_FLAG_FCW_BRAKE_ALERT;
         }
 
-        g_AccToClusterSignals.vehicle_speed_kmh = sim_speed;
-        g_AccToClusterSignals.set_speed_kmh     = g_ClusterToAccCommands.set_speed_req_kmh;
+        g_AccToClusterSignals.vehicle_speed_kmh = asw_out.vehicle_speed_kmh;
+        g_AccToClusterSignals.set_speed_kmh     = asw_out.set_speed_active_kmh;
         g_AccToClusterSignals.target_distance_m = dist_m;
         g_AccToClusterSignals.time_gap_level    = g_ClusterToAccCommands.gap_level_req;
-        g_AccToClusterSignals.warning_flags     = (dist_m < 12) ?
-                                                  (ACC_FLAG_TARGET_DETECTED | ACC_FLAG_FCW_BRAKE_ALERT) :
-                                                  ACC_FLAG_TARGET_DETECTED;
+        g_AccToClusterSignals.motor_pwm_duty    = asw_out.throttle_cmd_pct;
+        g_AccToClusterSignals.warning_flags     = flags;
 
-        alive_cnt = (alive_cnt + 1) & 0x0F;
+        g_AccSensorTelemetry.throttle_cmd_pct   = asw_out.throttle_cmd_pct;
+        g_AccSensorTelemetry.brake_cmd_pct      = asw_out.brake_cmd_pct;
+
+        alive_cnt = (uint8_t)((alive_cnt + 1U) & 0x0FU);
         g_AccToClusterSignals.alive_crc = Acc_ComputeAliveCrc(
             (const Acc_ClusterSignals_t *)&g_AccToClusterSignals, alive_cnt);
+
+        /* Log de telemetría PID cada 500 ms */
+        if (++diag_div >= 10U) {
+            diag_div = 0U;
+            printk("[ACC-PID] IGN:%u | Pot:%4u(%3u) | Vel:%3u/Ref:%3u | Thr:%3u%% Brk:%3u%% | Dist:%4u cm | ACC:%u IN1:%u Buz:%u\n",
+                   ign_on ? 1U : 0U,
+                   pot_raw,
+                   manual_speed_kmh,
+                   asw_out.vehicle_speed_kmh,
+                   asw_out.effective_target_kmh,
+                   asw_out.throttle_cmd_pct,
+                   asw_out.brake_cmd_pct,
+                   real_target ? fused_cm : 9999U,
+                   g_AccToClusterSignals.acc_state,
+                   asw_out.motor_in1_cmd ? 1U : 0U,
+                   asw_out.collision_alarm ? 1U : 0U);
+        }
 
         k_msleep(50);
     }
@@ -109,8 +148,11 @@ void OsTask_control(void *p1, void *p2, void *p3)
 /* Hilo 3: Comunicación CAN RX */
 void OsTask_comm_rx(void *p1, void *p2, void *p3)
 {
+    ARG_UNUSED(p1);
+    ARG_UNUSED(p2);
+    ARG_UNUSED(p3);
+
     while (1) {
-        /* Escucha tramas entrantes ISO-TP / OBD-II en el bus CAN */
         CanIf_PollUdsRx();
     }
 }
@@ -118,6 +160,10 @@ void OsTask_comm_rx(void *p1, void *p2, void *p3)
 /* Hilo 4: Comunicación CAN TX */
 void OsTask_comm_tx(void *p1, void *p2, void *p3)
 {
+    ARG_UNUSED(p1);
+    ARG_UNUSED(p2);
+    ARG_UNUSED(p3);
+
     uint8_t tx_snapshot[8];
     PduInfoType acc_pdu = {
         .SduDataPtr = tx_snapshot,
@@ -146,9 +192,13 @@ void OsTask_comm_tx(void *p1, void *p2, void *p3)
     }
 }
 
-/* Hilo 5: Lectura y fusión de sensores (TF-Luna + JSN-SR04T cada 50 ms) */
+/* Hilo 5: Lectura y fusión de sensores (TFmini Plus + JSN-SR04T cada 50 ms) */
 void OsTask_sensors(void *p1, void *p2, void *p3)
 {
+    ARG_UNUSED(p1);
+    ARG_UNUSED(p2);
+    ARG_UNUSED(p3);
+
     while (1) {
         Sensors_UpdateFusion_50ms();
         k_msleep(50);
@@ -158,6 +208,10 @@ void OsTask_sensors(void *p1, void *p2, void *p3)
 /* Hilo 6: Memoria No Volátil (NVM) */
 void OsTask_Nvm(void *p1, void *p2, void *p3)
 {
+    ARG_UNUSED(p1);
+    ARG_UNUSED(p2);
+    ARG_UNUSED(p3);
+
     while (1) {
         k_msleep(500);
     }
@@ -165,21 +219,19 @@ void OsTask_Nvm(void *p1, void *p2, void *p3)
 
 void Rte_Start(void)
 {
-    /* Inicializar Flash/NVS y cargar el VIN en RAM antes de arrancar tareas */
     if (Nvm_InitAndLoadVIN() != 0) {
         printk("[RTE] Advertencia: No se pudo montar NVS, usando VIN default en RAM\n");
     }
 
-    /* Inicializar driver CAN antes de arrancar los hilos de comunicación */
     if (CanIf_Init() != 0) {
         printk("[RTE] Fallo critico al inicializar CanIf\n");
         return;
     }
 
-    /* Inicializar Ignición (PTD2/PTD3), JSN-SR04T (PTB5/PTB4) y TF-Luna (LPUART0) */
     Sensors_And_Ignition_Init();
-
     Controles_Init();
+    IoHwAb_Init();
+    ASW_AccPid_Init();
 
     k_tid_t tid_diagnostic = k_thread_create(&thread_diagnostic_data, stack_diagnostic,
                                              K_THREAD_STACK_SIZEOF(stack_diagnostic),
